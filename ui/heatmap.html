@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>RuView — Multistatic Presence Heatmap</title>
+  <link rel="stylesheet" href="pose-fusion/css/style.css?v=18">
+  <style>
+    .heatmap-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 2fr) minmax(280px, 1fr);
+      gap: 16px;
+      padding: 16px;
+      height: calc(100vh - 110px);
+    }
+    .heatmap-panel {
+      position: relative;
+      background: rgba(8, 12, 18, 0.85);
+      border: 1px solid var(--bg-panel-border);
+      border-radius: 8px;
+      overflow: hidden;
+    }
+    #floor-canvas { display: block; width: 100%; height: 100%; }
+    .heatmap-overlay {
+      position: absolute; top: 12px; left: 12px;
+      font: 11px 'JetBrains Mono', monospace;
+      color: var(--text-label);
+      pointer-events: none;
+      background: rgba(0,0,0,0.55); padding: 8px 12px; border-radius: 6px;
+    }
+    .heatmap-overlay strong { color: var(--green-glow); }
+    .legend {
+      position: absolute; bottom: 12px; left: 12px;
+      font: 10px 'JetBrains Mono', monospace;
+      color: var(--text-label);
+      background: rgba(0,0,0,0.55); padding: 6px 10px; border-radius: 6px;
+    }
+    .legend-row { display: flex; align-items: center; gap: 6px; margin: 2px 0; }
+    .legend-swatch { width: 14px; height: 8px; border-radius: 2px; }
+    .side-stack { display: flex; flex-direction: column; gap: 12px; overflow-y: auto; }
+    .stat-row { display: flex; justify-content: space-between; padding: 4px 0; font-size: 11px; }
+    .stat-label { color: var(--text-label); }
+    .stat-value { color: var(--text-primary); font-weight: 600; }
+    .node-row {
+      display: flex; align-items: center; gap: 8px;
+      padding: 6px 8px; border-radius: 4px; margin-bottom: 4px;
+      background: rgba(255,255,255,0.03); font-size: 10.5px;
+    }
+    .node-row .nd { width: 8px; height: 8px; border-radius: 50%; }
+    .floorplan-warn {
+      position: absolute; top: 12px; right: 12px;
+      font: 10px 'JetBrains Mono', monospace;
+      color: #ffcc66; background: rgba(40,28,0,0.7);
+      padding: 6px 10px; border-radius: 4px; max-width: 240px; line-height: 1.4;
+    }
+  </style>
+</head>
+<body>
+
+  <header class="header">
+    <div class="header-left">
+      <div class="logo"><span class="pi">&pi;</span> RuView</div>
+      <div class="header-title">Multistatic Presence Heatmap — Real CSI, No Pose Synthesis</div>
+    </div>
+    <div class="header-right">
+      <div class="status-badge">
+        <span id="status-dot" class="status-dot offline"></span>
+        <span id="status-label">CONNECTING…</span>
+      </div>
+      <span id="tick-display" class="fps-badge">tick --</span>
+      <a href="index.html" class="back-link">&larr; Dashboard</a>
+      <a href="pose-fusion.html" class="back-link">Pose Fusion</a>
+      <a href="observatory.html" class="back-link">Observatory &rarr;</a>
+    </div>
+  </header>
+
+  <div class="heatmap-grid">
+
+    <div class="heatmap-panel">
+      <canvas id="floor-canvas"></canvas>
+      <div class="heatmap-overlay">
+        <div>Top-down room view &middot; <span id="ov-source" style="color:#ffd34a">--</span></div>
+        <div>Presence: <strong id="ov-presence">--</strong> &middot;
+             Confidence: <strong id="ov-conf">--</strong></div>
+        <div>Motion: <strong id="ov-motion">--</strong> &middot;
+             Breathing: <strong id="ov-breath">--</strong></div>
+      </div>
+      <div class="legend">
+        <div class="legend-row"><div class="legend-swatch" style="background:#001a33"></div>0 (calm)</div>
+        <div class="legend-row"><div class="legend-swatch" style="background:#0aa67a"></div>0.5</div>
+        <div class="legend-row"><div class="legend-swatch" style="background:#ffd34a"></div>0.8</div>
+        <div class="legend-row"><div class="legend-swatch" style="background:#ff5050"></div>1.0 (peak motion)</div>
+      </div>
+      <div class="floorplan-warn" id="floorplan-warn">
+        Floorplan: 2D placeholder. Drop a 3D LiDAR mesh into <code>ui/assets/loft.glb</code> to enable Three.js mode.
+      </div>
+    </div>
+
+    <div class="side-stack">
+
+      <div class="panel">
+        <div class="panel-title">&#9670; Mesh Status <span id="mesh-count" style="color:var(--green-glow);font-weight:normal">(0 nodes)</span></div>
+        <div id="mesh-list"></div>
+        <div style="margin-top:8px;font-size:9.5px;color:var(--text-label);line-height:1.4">
+          Each node contributes a directional component to the multistatic field.
+          More live nodes &rarr; sharper angular resolution.
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-title">&#9670; Aggregate Stats</div>
+        <div class="stat-row"><span class="stat-label">Mean RSSI</span>           <span class="stat-value" id="stat-rssi">--</span></div>
+        <div class="stat-row"><span class="stat-label">Variance</span>            <span class="stat-value" id="stat-var">--</span></div>
+        <div class="stat-row"><span class="stat-label">Motion band power</span>   <span class="stat-value" id="stat-motion">--</span></div>
+        <div class="stat-row"><span class="stat-label">Breathing band power</span><span class="stat-value" id="stat-breath">--</span></div>
+        <div class="stat-row"><span class="stat-label">Dominant freq</span>       <span class="stat-value" id="stat-freq">--</span></div>
+        <div class="stat-row"><span class="stat-label">Persons (est.)</span>      <span class="stat-value" id="stat-persons">--</span></div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-title">&#9670; What this is</div>
+        <div style="font-size:10.5px;color:var(--text-label);line-height:1.55">
+          This view shows what the 6-node CSI mesh actually delivers: a top-down field
+          driven by per-subcarrier variance × motion. Hot cells = where the WiFi signal
+          is most disrupted right now.<br><br>
+          <strong style="color:var(--text-primary)">Limb-level pose tracking</strong>
+          requires a trained CSI&rarr;keypoint model (MM-Fi / Wi-Pose). See the training
+          tab on the main dashboard. Until then, this heatmap is the most accurate
+          visualization the mesh can produce.
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-title">&#9670; Live CSI</div>
+        <div style="display:flex;gap:6px">
+          <input type="text" id="ws-url" value="ws://localhost:8765/ws/sensing"
+            style="flex:1;background:rgba(255,255,255,0.05);border:1px solid var(--bg-panel-border);
+                   color:var(--text-primary);padding:5px 8px;border-radius:4px;font-size:11px;
+                   font-family:'JetBrains Mono',monospace">
+          <button class="btn" id="connect-ws-btn">Connect</button>
+        </div>
+      </div>
+
+    </div>
+
+  </div>
+
+  <script type="module" src="heatmap/main.js?v=3"></script>
+</body>
+</html>

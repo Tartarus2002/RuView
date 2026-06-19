@@ -4,12 +4,12 @@
  * Main orchestration: video capture → CNN embedding → CSI processing → fusion → rendering
  */
 
-import { VideoCapture } from './video-capture.js?v=13';
-import { CsiSimulator } from './csi-simulator.js?v=13';
-import { CnnEmbedder } from './cnn-embedder.js?v=13';
-import { FusionEngine } from './fusion-engine.js?v=13';
-import { PoseDecoder } from './pose-decoder.js?v=13';
-import { CanvasRenderer } from './canvas-renderer.js?v=13';
+import { VideoCapture } from './video-capture.js?v=18';
+import { CsiSimulator } from './csi-simulator.js?v=18';
+import { CnnEmbedder } from './cnn-embedder.js?v=18';
+import { FusionEngine } from './fusion-engine.js?v=18';
+import { PoseDecoder } from './pose-decoder.js?v=18';
+import { CanvasRenderer } from './canvas-renderer.js?v=18';
 
 // === State ===
 let mode = 'dual';  // 'dual' | 'video' | 'csi'
@@ -53,6 +53,12 @@ const confSlider = document.getElementById('confidence-slider');
 const confValue = document.getElementById('confidence-value');
 const wsUrlInput = document.getElementById('ws-url');
 const connectWsBtn = document.getElementById('connect-ws-btn');
+const cameraSelect = document.getElementById('camera-select');
+const cameraSelectorRow = document.getElementById('camera-selector-row');
+const sourceSelect = document.getElementById('source-select');
+
+// PiCam HLS endpoint (MediaMTX on Pi Zero 2 W).
+const PICAM_HLS_URL = 'http://192.168.1.134:8888/cam/index.m3u8';
 
 // Fusion bar elements
 const videoBar = document.getElementById('video-bar');
@@ -93,8 +99,30 @@ function init() {
     updateModeUI();
   });
 
-  // Camera start
-  startCameraBtn.addEventListener('click', startCamera);
+  // Camera start (respects current source selection)
+  startCameraBtn.addEventListener('click', () => {
+    if (sourceSelect && sourceSelect.value === 'picam') startPiCam();
+    else startCamera();
+  });
+
+  // Camera switcher (USB devices)
+  cameraSelect.addEventListener('change', () => {
+    if (videoCapture.isActive && sourceSelect.value === 'webcam') startCamera(cameraSelect.value);
+  });
+
+  // Source switcher (Webcam vs PiCam network stream)
+  if (sourceSelect) {
+    sourceSelect.addEventListener('change', async () => {
+      const val = sourceSelect.value;
+      localStorage.setItem('ruview_pose_source', val);
+      cameraSelectorRow.style.display = val === 'webcam' ? 'flex' : 'none';
+      if (val === 'picam') {
+        await startPiCam();
+      } else {
+        await startCamera();
+      }
+    });
+  }
 
   // Pause
   pauseBtn.addEventListener('click', () => {
@@ -109,10 +137,11 @@ function init() {
     confValue.textContent = confidenceThreshold.toFixed(2);
   });
 
-  // WebSocket connect
+  // WebSocket connect (persist URL to survive reloads)
   connectWsBtn.addEventListener('click', async () => {
     const url = wsUrlInput.value.trim();
     if (!url) return;
+    localStorage.setItem('ruview_pose_ws', url);
     connectWsBtn.textContent = 'Connecting...';
     const ok = await csiSimulator.connectLive(url);
     connectWsBtn.textContent = ok ? '✓ Connected' : 'Connect';
@@ -136,17 +165,38 @@ function init() {
   });
   csiCnn.tryLoadWasm(wasmBase);
 
-  // Auto-connect to local sensing server WebSocket if available
-  const defaultWsUrl = 'ws://localhost:8765/ws/sensing';
+  // Preload hls.js so the first PiCam switch doesn't time out waiting for the CDN.
+  if (typeof Hls === 'undefined') {
+    const s = document.createElement('script');
+    s.src = 'https://cdn.jsdelivr.net/npm/hls.js@1.5.13/dist/hls.min.js';
+    s.async = true;
+    document.head.appendChild(s);
+  }
+
+  // Auto-connect to local sensing server WebSocket. Retry on failure so the
+  // user doesn't have to press Connect manually if the server is slow to start
+  // or temporarily unreachable.
+  const defaultWsUrl = localStorage.getItem('ruview_pose_ws') || 'ws://localhost:8765/ws/sensing';
   if (wsUrlInput) wsUrlInput.value = defaultWsUrl;
-  csiSimulator.connectLive(defaultWsUrl).then(ok => {
+
+  // Restore last-used source selection (Webcam / PiCam)
+  const savedSource = localStorage.getItem('ruview_pose_source');
+  if (savedSource && sourceSelect) sourceSelect.value = savedSource;
+  let _wsRetries = 0;
+  async function autoConnectCsi() {
+    if (csiSimulator.isLive) return;
+    const ok = await csiSimulator.connectLive(defaultWsUrl);
     if (ok && connectWsBtn) {
       connectWsBtn.textContent = '✓ Live ESP32';
       connectWsBtn.classList.add('active');
       statusLabel.textContent = 'LIVE CSI';
       statusDot.classList.remove('offline');
+    } else if (_wsRetries < 30) {
+      _wsRetries++;
+      setTimeout(autoConnectCsi, 2000);
     }
-  });
+  }
+  autoConnectCsi();
 
   // Auto-start camera for video/dual modes
   updateModeUI();
@@ -155,16 +205,57 @@ function init() {
   requestAnimationFrame(mainLoop);
 }
 
-async function startCamera() {
+async function populateCameraSelector() {
+  const devices = await VideoCapture.listVideoDevices();
+  cameraSelect.innerHTML = '';
+  devices.forEach((d, i) => {
+    const opt = document.createElement('option');
+    opt.value = d.deviceId;
+    opt.textContent = d.label || `Camera ${i + 1}`;
+    cameraSelect.appendChild(opt);
+  });
+  const virtual = devices.find(d => /obs|virtual/i.test(d.label));
+  if (virtual) cameraSelect.value = virtual.deviceId;
+  cameraSelectorRow.style.display = devices.length > 0 ? 'flex' : 'none';
+}
+
+async function startCamera(deviceId = null) {
   cameraPrompt.style.display = 'none';
-  const ok = await videoCapture.start();
+  videoCapture.stop();
+  const id = deviceId || cameraSelect.value || null;
+  const constraints = id
+    ? { video: { deviceId: { exact: id }, width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 } }, audio: false }
+    : {};
+  const ok = await videoCapture.start(constraints);
   if (ok) {
+    await populateCameraSelector();
+    if (id) cameraSelect.value = id;
     statusDot.classList.remove('offline');
     statusLabel.textContent = 'LIVE';
     resizeCanvases();
   } else {
     cameraPrompt.style.display = 'flex';
     cameraPrompt.querySelector('p').textContent = 'Camera access denied. Try CSI-only mode.';
+  }
+}
+
+async function startPiCam() {
+  cameraPrompt.style.display = 'none';
+  statusLabel.textContent = 'PICAM CONNECT…';
+  videoCapture.stop();
+  const ok = await videoCapture.startNetworkStream(PICAM_HLS_URL);
+  if (ok) {
+    statusDot.classList.remove('offline');
+    statusLabel.textContent = 'PICAM LIVE';
+    cameraSelectorRow.style.display = 'none';
+    resizeCanvases();
+  } else {
+    cameraPrompt.style.display = 'flex';
+    const errMsg = videoCapture.lastError ? `Reason: ${videoCapture.lastError}` : '';
+    cameraPrompt.querySelector('p').innerHTML =
+      `PiCam stream failed at <code>${PICAM_HLS_URL}</code>.<br>${errMsg}<br><br>` +
+      `<small>Verify in a new tab: <a href="${PICAM_HLS_URL}" target="_blank" style="color:#7df">open .m3u8 directly</a>. ` +
+      `If that downloads but playback fails here, the Pi service is up but hls.js can't reach the segments.</small>`;
   }
 }
 
@@ -271,13 +362,25 @@ function mainLoop(timestamp) {
   latency.fusion = performance.now() - t0f;
 
   // --- Pose Decode ---
-  // For CSI-only mode, generate a synthetic motion region from CSI energy
+  // For CSI-only mode, derive motion region from server's Kalman-tracked persons.
+  // Fallback to a centered estimate if no server bbox is available.
   if (mode === 'csi' && (!motionRegion || !motionRegion.detected)) {
     const csiPresence = csiSimulator.personPresence;
     if (csiPresence > 0.1) {
+      // Try to use the server's tracked bbox (normalized to 0–1).
+      // Server bbox is in pixel-space (0–640 × 0–480), normalize to 0–1.
+      const persons = csiSimulator.getPersonDetections();
+      let rx = 0.25, ry = 0.15, rw = 0.5, rh = 0.7;
+      if (persons.length > 0 && persons[0].bbox) {
+        const b = persons[0].bbox;
+        rx = Math.max(0, Math.min(0.95, b.x / 640));
+        ry = Math.max(0, Math.min(0.95, b.y / 480));
+        rw = Math.max(0.1, Math.min(1 - rx, b.width / 640));
+        rh = Math.max(0.1, Math.min(1 - ry, b.height / 480));
+      }
       motionRegion = {
         detected: true,
-        x: 0.25, y: 0.15, w: 0.5, h: 0.7,
+        x: rx, y: ry, w: rw, h: rh,
         coverage: csiPresence,
         motionGrid: null,
         gridCols: 10,
@@ -293,6 +396,36 @@ function mainLoop(timestamp) {
   };
 
   const keypoints = poseDecoder.decode(fusedEmb, motionRegion, elapsed, csiState);
+
+  // --- "Too close" banner toggle (set by pose-decoder when subject fills frame) ---
+  const tooCloseBanner = document.getElementById('too-close-banner');
+  if (tooCloseBanner) {
+    tooCloseBanner.style.display = keypoints && keypoints.tooClose ? 'block' : 'none';
+  }
+
+  // --- Mesh Status (per-node CSI mesh visibility) ---
+  const meshGrid = document.getElementById('mesh-grid');
+  const meshCount = document.getElementById('mesh-count');
+  if (meshGrid && meshCount && csiSimulator.getLiveNodes) {
+    const liveNodes = csiSimulator.getLiveNodes();
+    meshCount.textContent = `(${liveNodes.length} node${liveNodes.length === 1 ? '' : 's'})`;
+    if (liveNodes.length === 0) {
+      meshGrid.innerHTML = '<div style="grid-column:span 4;text-align:center;color:#888;padding:8px">No live mesh nodes</div>';
+    } else {
+      meshGrid.innerHTML = liveNodes.map(n => {
+        const rssi = Math.round(n.rssi || 0);
+        const fresh = n.ageMs < 1500;
+        const strength = rssi > -50 ? 1 : rssi > -65 ? 0.7 : rssi > -80 ? 0.4 : 0.2;
+        const bg = fresh ? `rgba(0,216,120,${0.15 + strength * 0.4})` : 'rgba(120,120,120,0.15)';
+        const dot = fresh ? '#00d878' : '#666';
+        return `<div style="background:${bg};border:1px solid ${dot};border-radius:4px;padding:4px 6px">
+          <div style="display:flex;align-items:center;gap:4px"><span style="width:6px;height:6px;border-radius:50%;background:${dot};display:inline-block"></span>N${n.node_id}</div>
+          <div style="color:#aaa;font-size:9px">${rssi} dBm</div>
+          <div style="color:#888;font-size:9px">${n.sc} sc</div>
+        </div>`;
+      }).join('');
+    }
+  }
 
   // --- Render Skeleton ---
   const labelMap = { dual: 'DUAL FUSION', video: 'VIDEO ONLY', csi: 'CSI ONLY' };

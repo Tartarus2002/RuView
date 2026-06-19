@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>RuView — Dual-Modal Pose Estimation</title>
-  <link rel="stylesheet" href="pose-fusion/css/style.css?v=13">
+  <link rel="stylesheet" href="pose-fusion/css/style.css?v=18">
 </head>
 <body>
 
@@ -26,6 +26,7 @@
       </div>
       <span id="fps-display" class="fps-badge">-- FPS</span>
       <a href="index.html" class="back-link">&larr; Dashboard</a>
+      <a href="heatmap.html" class="back-link">Heatmap</a>
       <a href="observatory.html" class="back-link">Observatory &rarr;</a>
     </div>
   </header>
@@ -38,6 +39,9 @@
       <video id="webcam" autoplay playsinline muted></video>
       <canvas id="skeleton-canvas"></canvas>
       <div class="video-overlay-label" id="mode-label">DUAL FUSION</div>
+      <div id="too-close-banner" style="display:none;position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);background:rgba(255,80,80,0.85);color:#fff;font:bold 13px 'JetBrains Mono',monospace;padding:8px 14px;border-radius:6px;letter-spacing:0.06em;text-transform:uppercase;pointer-events:none;z-index:5;text-shadow:0 1px 2px rgba(0,0,0,0.4)">
+        ◆ Too close — move back for full pose
+      </div>
 
       <div id="camera-prompt" class="camera-prompt">
         <div class="camera-prompt-label" id="prompt-mode-label">DUAL FUSION</div>
@@ -49,6 +53,15 @@
 
     <!-- Side Panels -->
     <div class="side-panels">
+
+      <!-- Mesh Status -->
+      <div class="panel">
+        <div class="panel-title">&#9670; CSI Mesh <span id="mesh-count" style="color:var(--green-glow);font-weight:normal">(0 nodes)</span></div>
+        <div id="mesh-grid" style="display:grid;grid-template-columns:repeat(4,1fr);gap:4px;font:10px 'JetBrains Mono',monospace"></div>
+        <div style="margin-top:6px;font-size:9.5px;color:var(--text-label);line-height:1.4">
+          Each cell = one ESP32-S3 contributing CSI. More live nodes &rarr; better multistatic geometry &amp; higher fusion confidence.
+        </div>
+      </div>
 
       <!-- Fusion Confidence -->
       <div class="panel">
@@ -161,10 +174,33 @@
           <button class="btn" id="pause-btn">⏸ Pause</button>
         </div>
 
-        <div class="slider-row">
+        <div class="slider-row" id="source-selector-row">
+          <label style="min-width:60px">Source</label>
+          <select id="source-select"
+            style="flex:1;background:rgba(255,255,255,0.05);border:1px solid var(--bg-panel-border);
+                   color:var(--text-primary);padding:5px 8px;border-radius:4px;font-size:11px;
+                   font-family:'JetBrains Mono',monospace;cursor:pointer">
+            <option value="webcam">Webcam (USB)</option>
+            <option value="picam">PiCam (192.168.1.134 / HLS)</option>
+          </select>
+        </div>
+
+        <div class="slider-row" id="camera-selector-row" style="display:none">
+          <label style="min-width:60px">Camera</label>
+          <select id="camera-select"
+            style="flex:1;background:rgba(255,255,255,0.05);border:1px solid var(--bg-panel-border);
+                   color:var(--text-primary);padding:5px 8px;border-radius:4px;font-size:11px;
+                   font-family:'JetBrains Mono',monospace;cursor:pointer">
+          </select>
+        </div>
+
+        <div class="slider-row" title="Minimum keypoint confidence to draw. Each of the 26 keypoints has its own 0–1 confidence; anything below this threshold is hidden. Lower = more limbs visible (but noisier). Higher = stricter (fewer limbs but more accurate). Recommended: 0.30 for dual-mode, 0.45+ for CSI-only.">
           <label>Confidence</label>
           <input type="range" id="confidence-slider" min="0" max="1" step="0.05" value="0.3">
           <span class="slider-val" id="confidence-value">0.30</span>
+        </div>
+        <div style="font-size:9.5px;color:var(--text-label);margin-top:-4px;margin-bottom:6px;line-height:1.35">
+          Lower → more limbs (noisier). Higher → stricter (fewer limbs). Try 0.30 for dual, 0.45+ for CSI-only.
         </div>
 
         <div style="margin-top:10px">
@@ -196,6 +232,6 @@
 
   </div><!-- /main-grid -->
 
-  <script type="module" src="pose-fusion/js/main.js?v=13"></script>
+  <script type="module" src="pose-fusion/js/main.js?v=18"></script>
 </body>
 </html>

@@ -74,6 +74,25 @@ export class CsiSimulator {
   get isLive() { return this.mode === 'live'; }
 
   /**
+   * Server-derived person detections (Kalman-tracked, from CSI sensing).
+   * Each entry: { id, confidence, bbox: { x, y, width, height }, keypoints, zone }
+   * bbox is in 0–640 / 0–480 pixel space from the server's pose estimator.
+   */
+  getPersonDetections() {
+    return this._livePersons || [];
+  }
+
+  /** Snapshot of all live mesh nodes seen in the last `maxAgeMs` window. */
+  getLiveNodes(maxAgeMs = 4000) {
+    if (!this._liveNodes) return [];
+    const now = Date.now();
+    return Object.entries(this._liveNodes)
+      .filter(([_, v]) => now - v.lastSeen < maxAgeMs)
+      .map(([id, v]) => ({ node_id: Number(id), rssi: v.rssi, sc: v.sc, ageMs: now - v.lastSeen }))
+      .sort((a, b) => a.node_id - b.node_id);
+  }
+
+  /**
    * Update person state from video detection (for correlated demo data).
    * When person exits frame, CSI maintains presence with slow decay
    * (simulating through-wall sensing capability).
@@ -298,6 +317,35 @@ export class CsiSimulator {
     // Sensing server sends: { type: "sensing_update", nodes: [{ amplitude: [...], subcarrier_count }], classification, features }
     this._liveAmplitude = new Float32Array(this.subcarriers);
     this._livePhase = new Float32Array(this.subcarriers);
+
+    // Track ALL nodes (not just nodes[0]) so the UI can reflect mesh enrichment.
+    // Keyed by node_id, each entry: { rssi, sc, lastSeen }
+    if (!this._liveNodes) this._liveNodes = {};
+    if (Array.isArray(msg.nodes)) {
+      const now = Date.now();
+      for (const n of msg.nodes) {
+        if (n.node_id == null) continue;
+        const prev = this._liveNodes[n.node_id];
+        // Never overwrite a cached non-zero sc with 0 — the Rust edge-vitals path
+        // hardcodes subcarrier_count=0 for all nodes even when CSI frames are live.
+        const newSc = (n.subcarrier_count != null && n.subcarrier_count > 0)
+          ? n.subcarrier_count
+          : (prev?.sc ?? 0);
+        this._liveNodes[n.node_id] = {
+          rssi: n.rssi_dbm != null ? n.rssi_dbm : (prev?.rssi ?? 0),
+          sc: newSc,
+          lastSeen: now,
+        };
+      }
+    }
+
+    // Cache server-derived person positions (Kalman-tracked bbox from CSI).
+    // Used by CSI-only mode to avoid the hardcoded fixed-figure problem.
+    if (Array.isArray(msg.persons) && msg.persons.length > 0) {
+      this._livePersons = msg.persons;
+    } else if (msg.classification && !msg.classification.presence) {
+      this._livePersons = [];
+    }
 
     // Extract amplitude from sensing_update node data
     const node = (msg.nodes && msg.nodes[0]) || msg;

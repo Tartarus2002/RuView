@@ -14,12 +14,17 @@ export class VideoCapture {
     this.brightnessScore = 0;
   }
 
+  static async listVideoDevices() {
+    await navigator.mediaDevices.getUserMedia({ video: true, audio: false }).catch(() => {});
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    return devices.filter(d => d.kind === 'videoinput');
+  }
+
   async start(constraints = {}) {
     const defaultConstraints = {
       video: {
         width: { ideal: 640 },
         height: { ideal: 480 },
-        facingMode: 'user',
         frameRate: { ideal: 30 }
       },
       audio: false
@@ -47,11 +52,143 @@ export class VideoCapture {
       this.stream.getTracks().forEach(t => t.stop());
       this.stream = null;
     }
+    if (this._hls) {
+      try { this._hls.destroy(); } catch (_) {}
+      this._hls = null;
+    }
+    this.video.pause();
     this.video.srcObject = null;
+    this.video.removeAttribute('src');
+    this.video.load();
+    this._sourceLabel = null;
   }
 
+  /**
+   * Stream from a network camera (HLS, e.g. MediaMTX from PiCam).
+   * @param {string} url - HLS playlist URL (e.g. http://192.168.1.134:8888/cam/index.m3u8)
+   * @returns {Promise<boolean>}
+   */
+  async startNetworkStream(url) {
+    this.stop();
+    this._sourceLabel = 'picam';
+    this._lastError = null;
+    // crossOrigin="anonymous" MUST be set before the video starts loading,
+    // otherwise the canvas becomes tainted and getImageData() throws.
+    // MediaMTX returns Access-Control-Allow-Origin: * on segments, so this works.
+    this.video.crossOrigin = 'anonymous';
+    this.video.muted = true;
+    this.video.playsInline = true;
+
+    // Safari + iOS support HLS natively; everywhere else needs hls.js.
+    const native = this.video.canPlayType('application/vnd.apple.mpegurl');
+    if (native) {
+      this.video.src = url;
+      try {
+        await this.video.play();
+        await this._waitForReady(8000);
+        this.offscreen.width = this.video.videoWidth || 1280;
+        this.offscreen.height = this.video.videoHeight || 720;
+        return this.video.readyState >= 2;
+      } catch (err) {
+        this._lastError = `Native HLS: ${err.message}`;
+        console.error('[Video] Native HLS playback failed:', err.message);
+        return false;
+      }
+    }
+
+    // Load hls.js from CDN if not already present.
+    if (typeof Hls === 'undefined') {
+      const ok = await this._loadHlsJs();
+      if (!ok) {
+        this._lastError = 'Failed to load hls.js from CDN (offline?)';
+        console.error('[Video] ' + this._lastError);
+        return false;
+      }
+    }
+
+    if (!Hls.isSupported()) {
+      this._lastError = 'hls.js not supported in this browser';
+      console.error('[Video] ' + this._lastError);
+      return false;
+    }
+
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (ok) => { if (!settled) { settled = true; resolve(ok); } };
+      try {
+        this._hls = new Hls({ lowLatencyMode: true, liveSyncDurationCount: 2, manifestLoadingTimeOut: 8000 });
+        this._hls.attachMedia(this.video);
+
+        this._hls.once(Hls.Events.MEDIA_ATTACHED, () => {
+          this._hls.loadSource(url);
+        });
+
+        this._hls.once(Hls.Events.MANIFEST_PARSED, async () => {
+          try {
+            await this.video.play();
+          } catch (err) {
+            // Autoplay may be blocked; the video element will play once user
+            // interacts. We still consider the stream "started".
+            console.warn('[Video] HLS play() blocked (autoplay policy):', err.message);
+          }
+          await this._waitForReady(8000);
+          this.offscreen.width = this.video.videoWidth || 1280;
+          this.offscreen.height = this.video.videoHeight || 720;
+          finish(this.video.readyState >= 2);
+        });
+
+        this._hls.on(Hls.Events.ERROR, (_evt, data) => {
+          if (data.fatal) {
+            this._lastError = `HLS ${data.type}/${data.details}`;
+            console.error('[Video] HLS fatal error:', data.type, data.details, data);
+            finish(false);
+          }
+        });
+
+        setTimeout(() => {
+          if (!settled) {
+            this._lastError = 'HLS timeout (no manifest after 10s)';
+            finish(this.isActive);
+          }
+        }, 10000);
+      } catch (err) {
+        this._lastError = err.message;
+        console.error('[Video] HLS setup failed:', err.message);
+        finish(false);
+      }
+    });
+  }
+
+  get lastError() { return this._lastError || null; }
+
+  _loadHlsJs() {
+    return new Promise((resolve) => {
+      const script = document.createElement('script');
+      script.src = 'https://cdn.jsdelivr.net/npm/hls.js@1.5.13/dist/hls.min.js';
+      script.onload = () => resolve(true);
+      script.onerror = () => resolve(false);
+      document.head.appendChild(script);
+    });
+  }
+
+  _waitForReady(timeoutMs = 4000) {
+    return new Promise((resolve) => {
+      if (this.video.readyState >= 2) return resolve();
+      const onReady = () => { cleanup(); resolve(); };
+      const cleanup = () => {
+        this.video.removeEventListener('loadeddata', onReady);
+        clearTimeout(timer);
+      };
+      const timer = setTimeout(() => { cleanup(); resolve(); }, timeoutMs);
+      this.video.addEventListener('loadeddata', onReady);
+    });
+  }
+
+  get sourceLabel() { return this._sourceLabel || (this.stream ? 'webcam' : null); }
+
   get isActive() {
-    return this.stream !== null && this.video.readyState >= 2;
+    const hasSource = this.stream !== null || this._hls !== null || !!this.video.src;
+    return hasSource && this.video.readyState >= 2;
   }
 
   get width() { return this.video.videoWidth || 640; }
