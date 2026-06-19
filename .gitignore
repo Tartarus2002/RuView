@@ -250,3 +250,21 @@ v1/src/sensing/mac_wifi
 # Local build scripts
 firmware/esp32-csi-node/build_firmware.batdata/
 models/
+
+# AI development tooling configs (kept local, not tracked in repo)
+CLAUDE.md
+CLAUDE.local.md
+.claude/
+.claude-flow/
+.swarm/
+.cursor/
+.cursorrules
+.cursorignore
+.gemini/
+.gemini.md
+.aider*
+.windsurfrules
+.windsurf/
+AGENTS.md
+COPILOT.md
+.github/copilot-instructions.md
